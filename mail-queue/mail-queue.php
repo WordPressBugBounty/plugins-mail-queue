@@ -4,7 +4,7 @@
  * Plugin Name:       Mail Queue
  * Plugin URI:        https://www.webdesign-muenchen.de/wordpress-plugin-mail-queue/
  * Description:       Take Control and improve Security of wp_mail(). Queue and log outgoing emails, and get alerted, if your website wants to send more emails than usual.
- * Version:           1.6.0
+ * Version:           1.6.1
  * Requires at least: 5.9
  * Requires PHP:      7.4
  * Author:            WDM
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) { exit; }
 PLUGIN VERSION
 **************************************************************** */
 
-$wdm_wpma_version = '1.6.0';
+$wdm_wpma_version = '1.6.1';
 
 
 
@@ -112,6 +112,81 @@ function wdm_wpma_safe_unserialize ($value) {
 }
 
 
+// One-shot guard against replaying a state-changing admin request.
+//
+// The Log/Queue list forms submit via GET so that search/filter/pagination
+// state stays in the URL (that is the WP_List_Table pattern). A side effect is
+// that a dispatched bulk action (delete / resend / send now) also ends up as a
+// bookmarkable URL: revisiting it — browser Back, history restore, link
+// prefetch — would re-run the action while the nonce is still valid (nonces
+// stay valid for hours), re-queueing or re-sending the same mails.
+//
+// This claims a *specific* action exactly once. The fingerprint covers the
+// action name, the affected row ids and the nonce, so only the identical
+// request is suppressed; a different selection (even under the same reusable
+// nonce) is a different fingerprint and runs normally. Returns true the first
+// time a fingerprint is claimed (caller proceeds), false on any repeat within
+// the window (caller skips).
+//
+// The TTL spans the whole nonce lifetime (nonces verify for up to 24h): a
+// replay is possible for exactly as long as its nonce still verifies, so a
+// shorter window would only cover part of the threat. The flip side — a
+// deliberately repeated identical action (same action, same ids, same still-
+// valid nonce) is also suppressed and reports 0 processed rows — is accepted:
+// only "resend the exact same selection again" is affected, and the zero-count
+// notice makes it visible.
+//
+// The claim uses add_option() as the cross-process gate on the unique
+// option_name key. (On current WP add_option() is INSERT..ON DUPLICATE KEY
+// UPDATE, so two writers racing with *different* values can in theory both
+// report success across a second boundary — converting the acquire to a plain
+// INSERT IGNORE is a logged follow-up. The per-row 'sending' claim in the
+// sender independently prevents double-sends regardless.) An expiring option
+// row is used rather than a transient on purpose: under a persistent object
+// cache a transient has no guaranteed lifetime and may be dropped before it
+// expires, which would defeat a guard that must reliably fire within its
+// window. On sites without an object cache the two behave identically.
+//
+// Each claim is its own option row (prefix wdm_wpma_claim_), self-expiring:
+// an expired row is treated as free and reclaimed in place. A best-effort
+// sweep of expired sibling rows keeps them from accumulating.
+function wdm_wpma_claim_action_once ( $fingerprint, $ttl = DAY_IN_SECONDS ) {
+    global $wpdb;
+    $key        = 'wdm_wpma_claim_' . md5( (string) $fingerprint );
+    $now        = time();
+    $expires_at = $now + max( 1, intval( $ttl ) );
+
+    wdm_wpma_sweep_expired_claims();
+
+    // Fresh claim: atomic on the unique option_name key.
+    if ( add_option( $key, $expires_at, '', /*autoload*/false ) ) { return true; }
+
+    // Row exists — only reclaimable if the previous claim has expired. Compare-
+    // and-swap so two concurrent requests can't both reclaim it: exactly one
+    // UPDATE changes the row (the DB row-lock serializes them).
+    $reclaimed = $wpdb->query( $wpdb->prepare(
+        "UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+        $expires_at, $key, $now
+    ) );
+    // Direct SQL bypasses the option cache; drop the stale entry so later reads
+    // (and add_option's notoptions flag) stay coherent under a persistent cache.
+    wp_cache_delete( $key, 'options' );
+
+    return $reclaimed === 1;
+}
+
+// Best-effort removal of expired replay-guard rows so they don't accumulate in
+// wp_options. Cheap and bounded: only this plugin's own claim rows, only the
+// expired ones.
+function wdm_wpma_sweep_expired_claims () {
+    global $wpdb;
+    $wpdb->query( $wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d",
+        $wpdb->esc_like( 'wdm_wpma_claim_' ) . '%', time()
+    ) );
+}
+
+
 function wdm_wpma_is_pause_on_alert_active() {
     return get_option('wdm_wpma_pause_on_alert_active') === '1';
 }
@@ -161,11 +236,17 @@ $wdm_wpma_options = wdm_wpma_get_settings(); // Get Settings
 
 
 /* ***************************************************************
-Overwrite wp_mail() if Plugin enabled and no Cron is running
+Overwrite wp_mail() if Plugin enabled
 **************************************************************** */
 $wdm_wpma_pre_wp_mail_priority = 99999;
 
-if (in_array($wdm_wpma_options['enabled'], ['1', 'paused'], /*strict*/true) && !wp_doing_cron()) {
+// Intercept in EVERY context, WP-Cron included: a mail sent from a cron job
+// (WooCommerce follow-ups, newsletters, or malware via wp_schedule_single_event)
+// must be queued, logged and counted towards the alert like any other. The
+// plugin's own sends stay exempt by bracketing wp_mail() with
+// remove_filter/add_filter at each dispatch site, not by disarming the filter
+// wholesale for the whole cron request.
+if (in_array($wdm_wpma_options['enabled'], ['1', 'paused'], /*strict*/true)) {
     // High priority: run late in the game to react to previous filters
     add_filter('pre_wp_mail', 'wdm_wpma_prewpmail', $wdm_wpma_pre_wp_mail_priority, 2);
 }
@@ -288,17 +369,62 @@ function wdm_wpma_prewpmail($return, $atts) {
         } else {
             if (!is_array($attachments)) { $attachments = array($attachments); }
             $newattachments = array();
+            $copy_failed    = false;
             global $wp_filesystem;
             if ( ! is_a( $wp_filesystem, 'WP_Filesystem_Base') ){
                 include_once(ABSPATH . 'wp-admin/includes/file.php');
                 WP_Filesystem();
             }
-            foreach($attachments as $item) {
-                $newfile = plugin_dir_path(__FILE__).'attachments/'.$subfolder.'/'.basename($item);
-                $wp_filesystem->copy($item,$newfile);
-                array_push($newattachments,$newfile);
+            // WP_Filesystem() returns false if no method resolves, leaving $wp_filesystem
+            // null. This code runs inside whatever request sent the mail - typically a
+            // visitor's form submit - so calling ->copy() on null would fatal the whole
+            // page. Degrade instead: queue the mail without attachments.
+            if ( ! is_a( $wp_filesystem, 'WP_Filesystem_Base') ) {
+                $copy_failed = true;
+                if ( defined('WP_DEBUG') && WP_DEBUG && defined('WP_DEBUG_LOG') && WP_DEBUG_LOG ) {
+                    error_log('[mail-queue] WP_Filesystem unavailable - attachments not stored');
+                }
+            } else {
+                $usednames = array();
+                foreach($attachments as $item) {
+                    // Two source files can share a basename (invoice.pdf from different
+                    // dirs). WP_Filesystem::copy() defaults to $overwrite=false and
+                    // RETURNS FALSE if the destination exists, so a collision would
+                    // otherwise queue a row pointing at the FIRST file's bytes under the
+                    // second file's name - the recipient silently gets the wrong file.
+                    $name = basename($item);
+                    if ( isset($usednames[$name]) ) {
+                        $usednames[$name]++;
+                        $ext  = pathinfo($name, PATHINFO_EXTENSION);
+                        $base = pathinfo($name, PATHINFO_FILENAME);
+                        $name = $base.'-'.$usednames[$name].($ext !== '' ? '.'.$ext : '');
+                    } else {
+                        $usednames[$name] = 1;
+                    }
+                    $newfile = plugin_dir_path(__FILE__).'attachments/'.$subfolder.'/'.$name;
+                    // Ignoring the return would queue a mail pointing at a file that was
+                    // never written - the whole mail then errors out at send time.
+                    if ( ! $wp_filesystem->copy($item,$newfile) ) {
+                        $copy_failed = true;
+                        if ( defined('WP_DEBUG') && WP_DEBUG && defined('WP_DEBUG_LOG') && WP_DEBUG_LOG ) {
+                            error_log('[mail-queue] Could not copy attachment: '.$item);
+                        }
+                        break;
+                    }
+                    array_push($newattachments,$newfile);
+                }
             }
-            $data['attachments'] = maybe_serialize($newattachments);
+            if ( $copy_failed ) {
+                // Partial copies are useless: send the mail without attachments rather
+                // than with a subset. Drop whatever was copied so no folder is orphaned.
+                if ( $newattachments ) {
+                    wdm_wpma_delete_attachment_folder( maybe_serialize($newattachments) );
+                }
+                $data['attachments'] = '';
+                $data['info']        = 'Error: Could not store attachments';
+            } else {
+                $data['attachments'] = maybe_serialize($newattachments);
+            }
         }
     }
     $inserted = $wpdb->insert($tableName,$data);
@@ -308,11 +434,19 @@ function wdm_wpma_prewpmail($return, $atts) {
     }
 
     if ($status == 'instant') {
+        // Returning null lets wp_mail() carry on and really send this mail, so the
+        // id must STAY set: a wp_mail_failed during that send has to mark this row.
         return null;
     } else if ( !$inserted ) {
         // No database entry, email cannot be send
+        wdm_wpma_set_current_mail_id( 0 );
         return false;
     } else {
+        // Row is queued and no wp_mail() follows in this request (we fake success
+        // below), so nothing is "in flight" anymore. Clear the id: leaving it set
+        // would let a later failing instant-send in the SAME request flip this
+        // perfectly fine queued row to 'error' via wdm_wpma_mail_failed().
+        wdm_wpma_set_current_mail_id( 0 );
         // Fake Submit by returning 'True'
         return true;
     }
@@ -355,11 +489,29 @@ function wdm_wpma_really_send_mail($item, $args = null) {
 
     $tableName = wdm_wpma_table();
 
-    // Row is not in a sendable state (already sent/error/event, e.g. a stale
-    // double-submit) — refuse silently, never rewrite its status.
+    // Row is not in a sendable state (already sent/error/event/sending, e.g. a
+    // stale double-submit or a row another dispatcher is mid-sending) — refuse
+    // silently, never rewrite its status.
     if ( !in_array($currentstatus, ['queue', 'high'], /*strict*/true) ) {
         return false;
     }
+
+    // Atomically CLAIM the row before doing anything that dispatches it. Both the
+    // cron picker and the "Send now" bulk action call this function; without a
+    // claim, two dispatchers that SELECTed the same still-'queue' row would both
+    // send it (admin Send-now racing a cron tick, or two cron ticks). This single
+    // conditional UPDATE flips the row queue/high -> 'sending' only while it is
+    // still unclaimed; whoever changed the row (rows_affected === 1) owns the send,
+    // everyone else backs off. 'sending' is a transient in-flight state, excluded
+    // from the cron picker/count ('queue'/'high' only), so a claimed row is never
+    // re-picked mid-send. The retention purge removes non-queue/high rows only
+    // past the retention window, so a mid-send row (fresh timestamp) is safe -
+    // and a crash-stranded 'sending' row gets cleaned up with the old logs.
+    $claimed = $wpdb->query( $wpdb->prepare(
+        "UPDATE `$tableName` SET `status` = 'sending' WHERE `id` = %d AND `status` IN ('queue','high')",
+        $item['id']
+    ) );
+    if ( $claimed !== 1 ) { return false; } // another dispatcher claimed it first
 
     // Recipient column is non-empty but unusable (e.g. serialized empty array from a
     // Bcc-only mail, or a corrupt value). Such a row can never be sent — fail it out,
@@ -389,6 +541,12 @@ function wdm_wpma_really_send_mail($item, $args = null) {
         if ($recipient_fallback) {
             $infodata['recipient_fallback'] = 'no recipient stored - mail was sent to the alert email address';
         }
+        // Preserve what the interceptor recorded at queue time (e.g. 'Error:
+        // Could not store attachments') - overwriting it here would erase the
+        // only trace that the mail went out degraded.
+        if ( isset($item['info']) && $item['info'] !== '' ) {
+            $infodata['queued_info'] = $item['info'];
+        }
         $info = $infodata ? json_encode($infodata) : '';
         $update = array('timestamp'=>current_time('mysql',false),'status'=>'sent','info'=>$info);
         if ($recipient_fallback) {
@@ -398,10 +556,11 @@ function wdm_wpma_really_send_mail($item, $args = null) {
     } else {
         // wp_mail() can return false WITHOUT firing wp_mail_failed (e.g. another plugin
         // short-circuits via pre_wp_mail). If wdm_wpma_mail_failed() already marked the
-        // row, the status is no longer queue/high and we must not overwrite its error
-        // message; otherwise fail the row out here so it can't clog the queue forever.
+        // row, its status is now 'error' and we must not overwrite its richer message;
+        // otherwise the row is still 'sending' (our claim) — fail it out here so it
+        // can't linger. (It can no longer be 'queue'/'high': we claimed it above.)
         $dbstatus = $wpdb->get_var($wpdb->prepare("SELECT `status` FROM `$tableName` WHERE `id` = %d", $item['id']));
-        if ( in_array($dbstatus, ['queue', 'high'], /*strict*/true) ) {
+        if ( $dbstatus === 'sending' ) {
             $wpdb->update($tableName,array('timestamp'=>current_time('mysql',false),'status'=>'error','info'=>'wp_mail() failed without error details (possibly blocked by another plugin)'),array('id'=>$item['id']),'%s','%d');
         }
     }
@@ -435,6 +594,15 @@ function wdm_wpma_delete_attachment_folder( $attachments_column ) {
         include_once(ABSPATH . 'wp-admin/includes/file.php');
         WP_Filesystem();
     }
+    // Same null-$wp_filesystem hazard as the intercept's copy block: WP_Filesystem()
+    // can return false. Leaving a folder behind is harmless; fataling here is not -
+    // this also runs from the queue sender and from bulk actions.
+    if ( ! is_a( $wp_filesystem, 'WP_Filesystem_Base') ) {
+        if ( defined('WP_DEBUG') && WP_DEBUG && defined('WP_DEBUG_LOG') && WP_DEBUG_LOG ) {
+            error_log('[mail-queue] WP_Filesystem unavailable - attachment folder not deleted: '.$folder);
+        }
+        return;
+    }
     $wp_filesystem->delete( $folder, true, 'd' );
 }
 
@@ -445,28 +613,60 @@ function wdm_wpma_delete_attachment_folder( $attachments_column ) {
 CRON
 **************************************************************** */
 
-// Cross-process lock for the cron sender
+// Cross-process lock for the cron sender.
 // An expires_at value lets a crashed worker's stale
 // lock be reclaimed instead of deadlocking the queue forever.
+// Returns the owned expires_at (truthy int) on success, or false if
+// another worker holds a still-valid lock. The returned value is what
+// wdm_wpma_release_lock_cron() uses to release *only its own* lock.
 function wdm_wpma_try_lock_cron () {
+    global $wpdb;
     $wdm_wpma_options = wdm_wpma_options();
     $key        = 'wdm_wpma_cron_lock';
     $ttl        = max(60, intval($wdm_wpma_options['queue_interval']) * 2);
     $expires_at = time() + $ttl;
 
-    if (add_option($key, $expires_at, '', /*autoload*/false)) { return true; }
+    // Fresh acquire: add_option relies on the unique option_name key, so it's
+    // atomic across processes - exactly one worker can create the row.
+    if (add_option($key, $expires_at, '', /*autoload*/false)) { return $expires_at; }
 
-    // Option exists — check whether the previous holder's lock has expired.
-    $existing = (int) get_option($key, 0);
-    if ($existing > 0 && $existing < time()) {
-        update_option($key, $expires_at, false);
-        return true;
-    }
+    // Option exists - try to reclaim it *only if* the previous holder's lock
+    // has expired. This must be atomic: a plain get_option -> compare ->
+    // update_option is check-then-act, so two workers hitting an expired lock
+    // in the same second would both win and double-send. A single conditional
+    // UPDATE (compare-and-swap) lets the DB pick exactly one winner - the row
+    // is changed only while it still carries the old (expired) expires_at, and
+    // whoever's UPDATE actually changed a row (rows_affected === 1) owns it.
+    $reclaimed = $wpdb->query( $wpdb->prepare(
+        "UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(option_value AS UNSIGNED) < %d",
+        $expires_at, $key, time()
+    ) );
+    // Direct SQL bypasses WP's option cache (persistent object cache stays
+    // stale otherwise: get_option would return the old value, add_option would
+    // trust a stale notoptions flag). Drop the cached entry so it re-reads.
+    wp_cache_delete($key, 'options');
+
+    // rows_affected === 1 => this worker changed the row => this worker owns it.
+    // 0 (row already advanced past our predicate) or false (query error) => lost.
+    if ($reclaimed === 1) { return $expires_at; }
     return false;
 }
 
-function wdm_wpma_release_lock_cron () {
-    delete_option('wdm_wpma_cron_lock');
+// Release the lock, but only if this worker still owns it: delete the row
+// solely while it still carries the expires_at we wrote. If a parallel worker
+// reclaimed the lock in the meantime (writing a different expires_at), this
+// matches nothing and correctly leaves that worker's lock intact.
+function wdm_wpma_release_lock_cron ( $owned_expires_at ) {
+    global $wpdb;
+    $key = 'wdm_wpma_cron_lock';
+    if ( !$owned_expires_at ) { return; }
+
+    $wpdb->query( $wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+        $key, (string) $owned_expires_at
+    ) );
+    // Keep the option cache coherent with the row we just deleted (see note above).
+    wp_cache_delete($key, 'options');
 }
 
 function wdm_wpma_search_mail_from_queue() {
@@ -483,19 +683,22 @@ function wdm_wpma_search_mail_from_queue() {
     $wdm_wpma_options['triggercount']++;
     if ($wdm_wpma_options['triggercount'] > 1) { return; }
 
-    // Cross-process lock: a second worker (e.g. a parallel cron tick) must back off.
-    // so we don't read the same rows twice and double-send them.
-    if (!wdm_wpma_try_lock_cron()) { return; }
+    // Cross-process lock: a second worker (e.g. a parallel cron tick) must back off,
+    // so we don't read the same rows twice and double-send them. The lock returns
+    // the expires_at we own; release scopes its delete to that value so we never
+    // clear a lock a parallel worker reclaimed after ours expired.
+    $lock = wdm_wpma_try_lock_cron();
+    if ($lock === false) { return; }
 
     try {
         wdm_wpma_search_mail_from_queue_locked();
     } finally {
-        wdm_wpma_release_lock_cron();
+        wdm_wpma_release_lock_cron($lock);
     }
 }
 
 function wdm_wpma_search_mail_from_queue_locked() {
-    global $wpdb;
+    global $wpdb, $wdm_wpma_pre_wp_mail_priority;
     $wdm_wpma_options = wdm_wpma_options();
 
     $tableName = wdm_wpma_table();
@@ -560,7 +763,14 @@ function wdm_wpma_search_mail_from_queue_locked() {
                 ]),
             );
             $wpdb->insert($tableName,$data);
+            // Send the alert past our own interceptor. This bracket is load-bearing:
+            // the filter is active in cron context too, so without it the alert would
+            // queue itself behind the very congestion it warns about (and never go out
+            // at all once pause_on_alert has paused sending). The row above is the log
+            // entry ('alert'), not a queue entry - it is never dispatched.
+            remove_filter('pre_wp_mail', 'wdm_wpma_prewpmail', $wdm_wpma_pre_wp_mail_priority);
             wp_mail($wdm_wpma_options['email'],$alertSubject,$alertMessage);
+            add_filter('pre_wp_mail', 'wdm_wpma_prewpmail', $wdm_wpma_pre_wp_mail_priority, 2);
         }
 
         if ($must_trigger_auto_pause) {
@@ -684,13 +894,23 @@ Install/Uninstall/Upgrade
 function wdm_wpma_uninstall () {
     global $wpdb;
 
+    // Resolve the table BEFORE deleting the settings: wdm_wpma_table() reads the
+    // tableName setting, so once wdm_wpma_settings is gone it would fall back to
+    // the default and we'd DROP wp_mail_queue - a table this install may not own -
+    // while leaving the configured one behind as an orphan.
+    $tableName = wdm_wpma_table();
+
     delete_option( 'wdm_wpma_settings' );
     delete_option( 'wdm_wpma_version' );
     delete_option( 'wdm_wpma_pause_on_alert_active' );
     delete_option( 'wdm_wpma_cron_lock' );
+    // Replay-guard rows (one self-expiring option per claimed action).
+    $wpdb->query( $wpdb->prepare(
+        "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s",
+        $wpdb->esc_like( 'wdm_wpma_claim_' ) . '%'
+    ) );
 
-    $tableName = $wpdb->prefix.'mail_queue';
-    $wpdb->query( "DROP TABLE IF EXISTS $tableName" );
+    $wpdb->query( "DROP TABLE IF EXISTS `$tableName`" );
 }
 
 /* Delete Cron when Plugin deactivated */
@@ -703,7 +923,11 @@ register_deactivation_hook( __FILE__, 'wdm_wpma_deactivate' );
 function wdm_wpma_updateDatabaseTables() {
     global $wpdb, $wdm_wpma_version;
 
-    $tableName = $wpdb->prefix.'mail_queue';
+    // Resolve the table the same way every read/write path does (honours the
+    // tableName setting). Hardcoding the default here would migrate/create
+    // wp_mail_queue while the plugin keeps using the configured table - the
+    // configured one would silently never receive schema changes.
+    $tableName = wdm_wpma_table();
 
     $charset_collate = $wpdb->get_charset_collate();
 
@@ -711,7 +935,7 @@ function wdm_wpma_updateDatabaseTables() {
     id mediumint(9) NOT NULL AUTO_INCREMENT,
     timestamp TIMESTAMP NOT NULL,
     status varchar(55) DEFAULT '' NOT NULL,
-    recipient varchar(255) DEFAULT '' NOT NULL,
+    recipient text NOT NULL,
     subject varchar(255) DEFAULT '' NOT NULL,
     message mediumtext NOT NULL,
     headers text NOT NULL,

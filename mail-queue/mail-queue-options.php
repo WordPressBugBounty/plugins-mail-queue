@@ -138,7 +138,9 @@ function wdm_wpma_render_bulk_action_notices() {
         if ($ok > 0) { $success = $ok.' item(s) have been deleted.'; }
     } else if ($action == 'resend') {
         if ($ok > 0) { $success = $ok.' email(s) have been put again into the <a href="admin.php?page=wdm_wpma_mail_queue-tab-queue">Queue</a>.'; }
-        if ($error > 0) { $failure = $error.' email(s) could not be resent. They had attachments, which are not available anymore. Only emails without attachments can be resent.'; }
+        // Covers both skip reasons: attachments gone, and rows that aren't resendable
+        // at all (already queued/sending, queue bookkeeping, or no longer existing).
+        if ($error > 0) { $failure = $error.' email(s) could not be resent. Only already sent or failed emails without attachments can be resent (attachments are deleted after the send attempt).'; }
     } else if ($action == 'sendnow') {
         if ($ok > 0) { $success = $ok.' email(s) have been sent.'; }
         if ($error > 0) { $failure = $error.' email(s) could not be sent.'; }
@@ -411,15 +413,19 @@ class wdm_wpma_Log_Table extends WP_List_Table {
     const PER_PAGE = 50;
 
     // Log view: one page of rows (paginated + filtered per request), newest first.
+    // Terminal/log rows only — the queue-side states (queue/high and the transient
+    // 'sending' claim) are excluded so an in-flight row never leaks onto the log tab.
     // Returns array( $items, $total_matching_rows ).
     public function get_log() {
-        return $this->query_view( "`status` != 'queue' AND `status` != 'high'", '`timestamp` DESC' );
+        return $this->query_view( "`status` != 'queue' AND `status` != 'high' AND `status` != 'sending'", '`timestamp` DESC' );
     }
 
     // Queue view: one page of rows (paginated + filtered per request), high prio first.
+    // Includes 'sending' (a row a dispatcher has claimed and is mid-sending) so an
+    // in-flight — or, after a crash mid-send, a stuck — row stays visible here.
     // Returns array( $items, $total_matching_rows ).
     public function get_queue() {
-        return $this->query_view( "`status` = 'queue' OR `status` = 'high'", '`status` ASC, `timestamp` ASC' );
+        return $this->query_view( "`status` = 'queue' OR `status` = 'high' OR `status` = 'sending'", '`status` ASC, `timestamp` ASC' );
     }
 
     // Statuses that can appear on the current tab. Doubles as the allowlist the
@@ -427,7 +433,9 @@ class wdm_wpma_Log_Table extends WP_List_Table {
     private function tab_statuses() {
         $page = isset($_GET['page']) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
         if ( $page === 'wdm_wpma_mail_queue-tab-queue' ) {
-            return array( 'queue', 'high' );
+            // 'sending' = a row a dispatcher has claimed and is mid-sending (transient);
+            // it belongs to the queue side so it stays visible/filterable while in flight.
+            return array( 'queue', 'high', 'sending' );
         }
         return array( 'sent', 'error', 'alert', 'event', 'instant' );
     }
@@ -775,11 +783,24 @@ class wdm_wpma_Log_Table extends WP_List_Table {
         $request_ids = isset( $_REQUEST['id'] ) ? wp_parse_id_list( wp_unslash( $_REQUEST['id'] ) ) : array();
         if ( empty( $request_ids ) ) { return; }
 
-        global $wpdb;
-        $tableName = wdm_wpma_table();
-
         // Default page to return to after the action (PRG) — the tab the action ran on.
         $current_page = isset($_GET['page']) ? sanitize_key($_GET['page']) : 'wdm_wpma_mail_queue';
+
+        // Replay guard: these actions change state (delete / resend / send now) and
+        // the list form submits via GET, so the dispatched action is a bookmarkable
+        // URL. Without this, revisiting it (Back button, history restore, prefetch)
+        // would run it again while the nonce is still valid. Claim the specific
+        // action once — keyed on action + selected ids + nonce — and treat any exact
+        // repeat as a no-op that just redirects back with a zero result, so the same
+        // mails are never deleted, re-queued or re-sent twice. A different selection
+        // under the same reusable nonce is a distinct fingerprint and runs normally.
+        $action_fingerprint = $current_action . '|' . implode( ',', $request_ids ) . '|' . $nonce;
+        if ( ! wdm_wpma_claim_action_once( $action_fingerprint ) ) {
+            wdm_wpma_bulk_action_redirect( $current_page, $current_action, 0, 0 );
+        }
+
+        global $wpdb;
+        $tableName = wdm_wpma_table();
 
         switch ( $current_action ) {
             case 'delete':
@@ -805,6 +826,16 @@ class wdm_wpma_Log_Table extends WP_List_Table {
                 $count_error  = 0;
                 foreach($request_ids as $id) {
                     $maildata = $wpdb->get_row($wpdb->prepare("SELECT * FROM `$tableName` WHERE `id` = %d", $id));
+                    // Skip rows that aren't resendable real mails. Allowlist, not denylist:
+                    // an unknown/new status must never become silently resendable.
+                    // - null: deleted or foreign id (PHP 8 fatals on ->attachments otherwise,
+                    //   and an empty row would be dispatched as 'ERROR // ' junk to the alert address)
+                    // - alert/event: queue bookkeeping, not outgoing mail (mirrors the REST 404 guard)
+                    // - queue/high/sending: already pending or mid-flight — re-queuing duplicates them
+                    if ( !$maildata || !in_array( $maildata->status, array( 'sent', 'error', 'instant' ), /*strict*/true ) ) {
+                        $count_error++;
+                        continue;
+                    }
                     if (!$maildata->attachments || $maildata->attachments == '') {
                         $count_resend++;
                         $data = array(
@@ -882,8 +913,13 @@ function wdm_wpma_settings_init() {
 add_action('admin_init','wdm_wpma_settings_init');
 
 
-// Sanitize and validate plugin settings;
-// compares old and new settings to detect manual changes of the "enabled" status and clear the "pause on alert" state if necessary
+// Sanitize and validate plugin settings. Rebuilds the array from an allowlist:
+// only known keys survive, each validated — unexpected keys from a crafted
+// POST are dropped. tableName is deliberately NOT accepted from input (the
+// settings form never submits it); it is carried over from the stored
+// settings, so a forged request cannot repoint the plugin at another table.
+// Also compares old and new settings to detect manual changes of the "enabled"
+// status and clear the "pause on alert" state if necessary.
 function wdm_wpma_sanitize_settings ($settings) {
     $settings = is_array($settings) ? $settings : array();
 
@@ -895,10 +931,44 @@ function wdm_wpma_sanitize_settings ($settings) {
     if ( !in_array($new_enabled, array('0', '1', 'paused'), true) ) {
         $new_enabled = '0';
     }
-    $settings['enabled'] = $new_enabled;
 
-    $pause_on_alert = isset($settings['pause_on_alert']) ? (string) $settings['pause_on_alert'] : '0';
-    $settings['pause_on_alert'] = $pause_on_alert === '1' ? '1' : '0';
+    $clean = array();
+    $clean['enabled'] = $new_enabled;
+
+    $clean['pause_on_alert'] = (isset($settings['pause_on_alert']) && (string) $settings['pause_on_alert'] === '1') ? '1' : '0';
+    $clean['alert_enabled']  = (isset($settings['alert_enabled'])  && (string) $settings['alert_enabled']  === '1') ? '1' : '0';
+
+    // Positive integers; on a missing key fall back to the stored value (the
+    // sanitizer also runs on programmatic update_option() calls that may not
+    // carry the full form field set), then to the shipped default.
+    $int_defaults = array('queue_amount' => '1', 'queue_interval' => '5', 'email_amount' => '10', 'clear_queue' => '14');
+    foreach ($int_defaults as $key => $default) {
+        if (isset($settings[$key])) {
+            $raw = $settings[$key];
+        } elseif (isset($old_settings[$key])) {
+            $raw = $old_settings[$key];
+        } else {
+            $raw = $default;
+        }
+        $clean[$key] = (string) max(1, intval($raw));
+    }
+
+    $unit = isset($settings['queue_interval_unit']) ? $settings['queue_interval_unit'] : (isset($old_settings['queue_interval_unit']) ? $old_settings['queue_interval_unit'] : 'minutes');
+    $clean['queue_interval_unit'] = in_array($unit, array('minutes', 'seconds'), true) ? $unit : 'minutes';
+
+    $email = isset($settings['email']) ? sanitize_email($settings['email']) : '';
+    if ($email === '') {
+        $old_email = isset($old_settings['email']) ? sanitize_email($old_settings['email']) : '';
+        $email = $old_email !== '' ? $old_email : sanitize_email(get_option('admin_email'));
+    }
+    $clean['email'] = $email;
+
+    // Carried over, never taken from input. Same charset filter as
+    // wdm_wpma_table(); empty result → omit, the defaults fill it in.
+    if (isset($old_settings['tableName'])) {
+        $tableName = preg_replace('/[^A-Za-z0-9_]/', '', (string) $old_settings['tableName']);
+        if ($tableName !== '') { $clean['tableName'] = $tableName; }
+    }
 
     if ($new_enabled !== 'paused' || ($new_enabled === 'paused' && $old_enabled !== 'paused')) {
         wdm_wpma_clear_pause_on_alert_state();
@@ -914,7 +984,7 @@ function wdm_wpma_sanitize_settings ($settings) {
         }
     }
 
-    return $settings;
+    return $clean;
 }
 
 function wdm_wpma_render_option_status() {
@@ -959,7 +1029,10 @@ function wdm_wpma_render_option_queue() {
     }
     
     echo ' by <i><a href="https://developer.wordpress.org/plugins/cron/" target="_blank">WP Cron</a></i>. ';
-    
+
+    // Shown/hidden by JS (assets/js/wdm-wpma-admin.js) when the configured rate
+    // exceeds 20 mails/minute (minutes unit) or 1 mail per 2 seconds (seconds unit).
+    echo '<p id="wdm-wpma-rate-notice" class="wdm-wpma-rate-notice" hidden><b>That\'s a lot of email.</b> One of this plugin\'s jobs is to act as a safety net: if your site is ever compromised or a form gets abused, the queue is what keeps mass spam from leaving your server unnoticed. At this rate that safety net has little effect. Consider a slower rate unless you really need it.</p>';
 }
 
 function wdm_wpma_render_option_log() {

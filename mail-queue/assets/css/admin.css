@@ -10,6 +10,9 @@
 	.toplevel_page_wdm_wpma_mail_queue form[action="options.php"] { background-position: bottom 3.5rem right 5rem; }
 }
 .wdm-wpma-select-all                                          { margin-left: 0 !important; }
+/* .form-table prefix outweighs core's `.form-table td p` margin reset */
+.form-table p.wdm-wpma-rate-notice                            { display: block; max-width: 40em; margin: .75em 0 0; padding: .75em 1em; background: #fcf9e8; border-left: 4px solid #dba617; border-radius: .25em; }
+.form-table p.wdm-wpma-rate-notice[hidden]                    { display: none; } /* display:block above would override the hidden attribute */
 h1.wdm-wpma-title                                             { position: relative; padding: 3rem 0 3rem 7.5rem; }
 h1.wdm-wpma-title::before                                     { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 6rem; height: 6rem; background: url("../img/mail-queue-icon.gif?v=1.0.0") scroll no-repeat center center/contain transparent; }
 @media (-webkit-min-device-pixel-ratio: 1.5) {
