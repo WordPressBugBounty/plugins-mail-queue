@@ -5,7 +5,7 @@ on:
   push:
     branches: ["master", "main"]
   schedule:
-    - cron: '58 7 * * *'
+    - cron: '8 23 * * *'
 
 jobs:
   semgrep:
