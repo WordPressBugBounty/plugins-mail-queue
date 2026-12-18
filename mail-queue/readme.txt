@@ -3,7 +3,7 @@ Contributors: wdm-team
 Donate link: https://www.webdesign-muenchen.de
 Tags: email, mail, queue, email log, wp_mail
 Requires at least: 5.9
-Tested up to: 7.1
+Tested up to: 7.2
 Stable tag: 1.6.2
 Requires PHP: 7.4
 License: GPLv3 or later
